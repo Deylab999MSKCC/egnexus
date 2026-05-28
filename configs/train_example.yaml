@@ -1,0 +1,25 @@
+# -----------------------------------------------------------------------------
+# egNexus training config template
+#
+# Copy this file (e.g. configs/train_strict.yaml), edit the values below,
+# then run the pipeline with --config pointing at your copy.
+# -----------------------------------------------------------------------------
+
+# Name for this training run. Output goes to runs/<run_name>/.
+run_name: train_example
+
+# Path to the feature matrix TSV.
+# Can be relative to the repo root, or absolute.
+feat: data/egNexus_cp_de_featureset.txt
+
+# Paths to the positive and negative label files (one trio per line, no header).
+pos: labels/example_pos.txt
+neg: labels/example_neg.txt
+
+# Optional HPO settings. Omit any of these to use defaults.
+# hpo:
+#   trials:  100        # number of Optuna trials
+#   n_folds: 5          # K for stratified K-fold CV during HPO
+#   metric:  auprc      # 'auprc' (default) or 'auroc'
+#   n_jobs:  4          # XGBoost threads per fit during HPO
+#   seed:    42         # sampler/fold/XGBoost seed during HPO

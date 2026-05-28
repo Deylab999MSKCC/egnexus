@@ -1,40 +1,47 @@
 #!/usr/bin/env python3
 """
-evaluate.py — Compute classification metrics for a predictions file
-against an arbitrary (pos, neg) label set.
+Step 5: Evaluate a training run's predictions against one or more (pos, neg)
+label sets.
 
-Required arguments:
-    --scores  Predictions parquet (must have chrm_gene_peak + a score column)
-    --pos     Positive trios file
-    --neg     Negative trios file
-    --out     Output directory
+Two modes:
 
-The script:
-    1. Inner-joins predictions with labels on chrm_gene_peak.
-    2. Computes overall and per-chromosome AUROC, AUPRC, Brier.
-    3. Writes calibration plot.
-    4. Copies pos/neg files into <out>/labels/ for reproducibility.
-    5. Writes <out>/manifest.json with provenance.
+BATCH MODE (recommended) — drive multiple evaluations from one config:
 
-Two common use cases:
+    python code/evaluate.py --config configs/eval_compare.yaml
 
-1. Cross-evaluation: evaluate genome-wide predictions from one training run
-   against a different label set than the one used to train.
+The eval config names a training run to evaluate, then lists multiple
+label sets to compare against. Each label set produces its own
+runs/<train_run>/eval/<name>/ directory with metrics + calibration plot.
+Example config:
 
-       python evaluate.py \\
-           --scores runs/train_A/scores/egnexus_scores.parquet \\
-           --pos    labels/B_pos.txt \\
-           --neg    labels/B_neg.txt \\
-           --out    runs/train_A/eval/against_B
+    # configs/eval_compare.yaml
+    train_run: train_strict       # uses runs/train_strict/scores/egnexus_scores.parquet
+    label_sets:
+      - name: strict
+        pos: labels/strict_pos.txt
+        neg: labels/strict_neg.txt
+      - name: lenient
+        pos: labels/lenient_pos.txt
+        neg: labels/lenient_neg.txt
+      - name: other
+        pos: labels/other_pos.txt
+        neg: labels/other_neg.txt
 
-2. Subset evaluation: evaluate LOCO held-out predictions against a subset of
-   the training labels (e.g. high-confidence subset).
+ONE-OFF MODE — single eval via CLI, no config:
 
-       python evaluate.py \\
-           --scores runs/train_A/eval/holdout_predictions.parquet \\
-           --pos    labels/high_conf_pos.txt \\
-           --neg    labels/A_neg.txt \\
-           --out    runs/train_A/eval/high_conf
+    python code/evaluate.py \\
+        --scores runs/train_strict/scores/egnexus_scores.parquet \\
+        --pos    labels/lenient_pos.txt \\
+        --neg    labels/lenient_neg.txt \\
+        --out    runs/train_strict/eval/against_lenient
+
+Each evaluation writes:
+    overall_metrics.json     AUROC, AUPRC, Brier, counts
+    per_chromosome_metrics.json
+    calibration.png
+    evaluation_table.parquet
+    manifest.json            inputs + outputs for that eval
+    labels/{pos,neg}.txt     copies of the pos/neg used
 """
 
 import argparse
@@ -50,28 +57,19 @@ from sklearn.metrics import (
 )
 from sklearn.calibration import calibration_curve
 
-from _common import copy_label_files, file_info, now_iso
+from _common import copy_label_files, file_info, now_iso, load_config
 
 
 def evaluate_predictions(preds_df, labels_df, outdir, score_col="score_mean", title=None):
     """
-    Compute metrics and save outputs to outdir.
+    Compute metrics, save outputs, return overall metrics dict.
 
     Args:
         preds_df: DataFrame with ['chrm_gene_peak', score_col].
         labels_df: DataFrame with ['chrm_gene_peak', 'label'].
-        outdir: output directory (created if needed).
+        outdir: output directory.
         score_col: name of score column in preds_df.
         title: calibration plot title.
-
-    Writes:
-        outdir/overall_metrics.json
-        outdir/per_chromosome_metrics.json
-        outdir/calibration.png
-        outdir/evaluation_table.parquet
-
-    Returns:
-        dict of overall metrics.
     """
     outdir = Path(outdir)
     outdir.mkdir(parents=True, exist_ok=True)
@@ -90,8 +88,7 @@ def evaluate_predictions(preds_df, labels_df, outdir, score_col="score_mean", ti
               f"evaluating on {n_matched:,} matched rows")
 
     if n_matched == 0:
-        raise ValueError("No label rows matched the predictions. Check that "
-                         "trio format matches between labels and predictions.")
+        raise ValueError("No label rows matched the predictions.")
 
     merged["chr"] = merged["chrm_gene_peak"].str.split("_", n=1, expand=True)[0]
     y = merged["label"].values
@@ -167,68 +164,51 @@ def evaluate_predictions(preds_df, labels_df, outdir, score_col="score_mean", ti
     return overall
 
 
-def parse_args():
-    p = argparse.ArgumentParser(description="Evaluate predictions against a (pos, neg) label set")
-    p.add_argument("--scores",    required=True, help="Predictions parquet")
-    p.add_argument("--pos",       required=True, help="Positive trios file")
-    p.add_argument("--neg",       required=True, help="Negative trios file")
-    p.add_argument("--out",       required=True, help="Output directory")
-    p.add_argument("--score-col", default=None,
-                   help="Score column name (auto-detect from "
-                        "['score_mean', 'egNexus', 'score'] if not given)")
-    p.add_argument("--title",     default=None, help="Calibration plot title")
-    return p.parse_args()
-
-
-def main():
-    args = parse_args()
-
-    print(f"Loading predictions from {args.scores}")
-    preds = pd.read_parquet(args.scores)
+def run_single_eval(scores_path, pos_path, neg_path, out_dir, score_col=None, title=None):
+    """One evaluation: load files, compute metrics, copy labels, write manifest."""
+    print(f"\nLoading predictions from {scores_path}")
+    preds = pd.read_parquet(scores_path)
     print(f"  {len(preds):,} prediction rows")
 
-    score_col = args.score_col
     if score_col is None:
         for c in ("score_mean", "egNexus", "score"):
             if c in preds.columns:
                 score_col = c
                 break
         if score_col is None:
-            raise ValueError(f"No score column in {args.scores}. Columns: {list(preds.columns)}")
+            raise ValueError(f"No score column in {scores_path}. Columns: {list(preds.columns)}")
     print(f"  using score column: {score_col}")
 
-    print(f"Loading positives from {args.pos}")
-    pos = pd.read_csv(args.pos, sep="\t", header=None, names=["chrm_gene_peak"])
+    print(f"Loading positives from {pos_path}")
+    pos = pd.read_csv(pos_path, sep="\t", header=None, names=["chrm_gene_peak"])
     print(f"  {len(pos):,} positive trios")
 
-    print(f"Loading negatives from {args.neg}")
-    neg = pd.read_csv(args.neg, sep="\t", header=None, names=["chrm_gene_peak"])
+    print(f"Loading negatives from {neg_path}")
+    neg = pd.read_csv(neg_path, sep="\t", header=None, names=["chrm_gene_peak"])
     print(f"  {len(neg):,} negative trios")
 
     pos["label"] = 1
     neg["label"] = 0
     labels = pd.concat([pos, neg], ignore_index=True)
 
-    out_dir = Path(args.out)
+    out_dir = Path(out_dir)
     print(f"\nEvaluating into {out_dir} ...")
     overall = evaluate_predictions(
         preds_df  = preds,
         labels_df = labels,
         outdir    = out_dir,
         score_col = score_col,
-        title     = args.title or f"Eval: {Path(args.pos).name} / {Path(args.neg).name}",
+        title     = title or f"Eval: {Path(pos_path).name} / {Path(neg_path).name}",
     )
 
-    # Copy label files into the eval directory for full reproducibility
-    _, _, pos_info, neg_info = copy_label_files(args.pos, args.neg, out_dir)
-    print(f"\nCopied label files into {out_dir / 'labels'}/")
+    _, _, pos_info, neg_info = copy_label_files(pos_path, neg_path, out_dir)
+    print(f"  copied labels into {out_dir / 'labels'}/")
 
-    # Manifest for this evaluation
     manifest = {
         "evaluation_dir": str(out_dir.resolve()),
         "created_at":     now_iso(),
         "inputs": {
-            "scores":       file_info(args.scores),
+            "scores":       file_info(scores_path),
             "pos":          pos_info,
             "neg":          neg_info,
             "score_column": score_col,
@@ -237,8 +217,130 @@ def main():
     }
     with open(out_dir / "manifest.json", "w") as f:
         json.dump(manifest, f, indent=2)
-    print(f"Wrote manifest: {out_dir / 'manifest.json'}")
-    print(f"\nDone — outputs in {out_dir}")
+    return overall
+
+
+def parse_args():
+    p = argparse.ArgumentParser(description="Evaluate predictions against (pos, neg) label sets")
+    # Batch mode
+    p.add_argument("--config", default=None, help="Eval config YAML (batch mode)")
+    # One-off mode
+    p.add_argument("--scores", default=None, help="Predictions parquet (one-off mode)")
+    p.add_argument("--pos",    default=None, help="Positive trios file (one-off mode)")
+    p.add_argument("--neg",    default=None, help="Negative trios file (one-off mode)")
+    p.add_argument("--out",    default=None, help="Output directory (one-off mode)")
+    p.add_argument("--score-col", default=None, help="Score column name (auto-detect if omitted)")
+    return p.parse_args()
+
+
+def main():
+    args = parse_args()
+
+    if args.config:
+        # Batch mode: drive multiple evals from a config
+        config = load_config(args.config)
+        if "train_run" not in config or "label_sets" not in config:
+            raise KeyError("Eval config must have 'train_run' and 'label_sets' keys")
+
+        train_run = config["train_run"]
+        train_dir = Path("runs") / train_run
+        scores_path = train_dir / "scores" / "egnexus_scores.parquet"
+
+        # Distinguish "directory doesn't exist" from "scores not produced"
+        if not train_dir.exists():
+            available = sorted(p.name for p in Path("runs").iterdir() if p.is_dir()) \
+                if Path("runs").exists() else []
+            raise FileNotFoundError(
+                f"Training run directory {train_dir} does not exist.\n"
+                f"  The 'train_run' value in your eval config ({train_run!r}) "
+                f"must match the run_name of a training run that has already "
+                f"been trained.\n"
+                f"  Available trained runs: {available if available else '(none)'}\n"
+                f"  If this is the first time setting up, run Steps 1-4 "
+                f"with a training config whose run_name is {train_run!r} first."
+            )
+        if not scores_path.exists():
+            raise FileNotFoundError(
+                f"{scores_path} not found.\n"
+                f"  The run directory exists but no genome-wide scores were "
+                f"produced. This usually means Step 3 was run in --eval-only "
+                f"mode (which skips genome-wide prediction) or Step 4 "
+                f"(aggregate_and_eval.py) hasn't been run yet.\n"
+                f"  To fix: re-run Step 3 in FULL mode (no --eval-only), then "
+                f"run Step 4 to aggregate, then re-try this evaluation."
+            )
+
+        print(f"Eval config: {args.config}")
+        print(f"Training run: {train_run}")
+        print(f"Scores: {scores_path}")
+        print(f"Label sets to evaluate against: {len(config['label_sets'])}")
+
+        summary = []
+        for ls in config["label_sets"]:
+            for k in ("name", "pos", "neg"):
+                if k not in ls:
+                    raise KeyError(f"Each label_sets entry must have 'name', 'pos', 'neg'; got {ls}")
+            name = ls["name"]
+            out_dir = train_dir / "eval" / name
+            print(f"\n--- Eval '{name}' ---")
+            try:
+                overall = run_single_eval(
+                    scores_path = scores_path,
+                    pos_path    = ls["pos"],
+                    neg_path    = ls["neg"],
+                    out_dir     = out_dir,
+                    score_col   = args.score_col,
+                    title       = f"{train_run} vs {name}",
+                )
+                summary.append({
+                    "name":  name,
+                    "AUROC": overall["AUROC"],
+                    "AUPRC": overall["AUPRC"],
+                    "Brier": overall["Brier"],
+                    "n":     overall["n_total"],
+                    "out":   str(out_dir),
+                })
+            except Exception as e:
+                print(f"  FAILED: {e}")
+                summary.append({"name": name, "error": str(e)})
+
+        # Summary table
+        print(f"\n========= Summary: {train_run} vs N label sets =========")
+        print(f"{'eval set':<20} {'AUROC':>7} {'AUPRC':>7} {'Brier':>7} {'n':>8}")
+        for s in summary:
+            if "error" in s:
+                print(f"{s['name']:<20} ERROR: {s['error']}")
+            else:
+                print(f"{s['name']:<20} {s['AUROC']:>7.4f} {s['AUPRC']:>7.4f} {s['Brier']:>7.4f} {s['n']:>8,}")
+
+        # Write summary at the train run's eval/ dir
+        summary_path = train_dir / "eval" / "summary.json"
+        with open(summary_path, "w") as f:
+            json.dump({
+                "train_run": train_run,
+                "scores":    str(scores_path),
+                "config":    str(Path(args.config).resolve()),
+                "created_at": now_iso(),
+                "evaluations": summary,
+            }, f, indent=2)
+        print(f"\nWrote summary: {summary_path}")
+
+    else:
+        # One-off mode: --scores --pos --neg --out
+        missing = [k for k in ("scores", "pos", "neg", "out") if getattr(args, k) is None]
+        if missing:
+            raise SystemExit(
+                f"Either --config OR --scores/--pos/--neg/--out must be provided. "
+                f"Missing: {', '.join('--' + m for m in missing)}"
+            )
+        run_single_eval(
+            scores_path = args.scores,
+            pos_path    = args.pos,
+            neg_path    = args.neg,
+            out_dir     = args.out,
+            score_col   = args.score_col,
+        )
+        print(f"\nDone — outputs in {args.out}")
 
 
 if __name__ == "__main__":

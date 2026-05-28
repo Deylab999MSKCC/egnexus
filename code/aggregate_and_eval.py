@@ -3,22 +3,22 @@
 Step 4: Aggregate per-chromosome outputs and run the canonical LOCO eval.
 
 What this does:
-  1. Concatenates per-chromosome prediction parquets (if Step 3 was run
-     in full mode) into <run-dir>/scores/egnexus_scores.parquet —
-     the genome-wide deliverable.
-  2. Concatenates per-chromosome held-out parquets into
-     <run-dir>/eval/holdout_predictions.parquet.
-  3. Runs canonical evaluation (model vs the same labels used to train it)
-     and writes results to <run-dir>/eval/canonical/.
-  4. Computes feature importance averaged across all trained boosters.
+    1. Concatenates per-chromosome prediction parquets (if Step 3 was run
+       in full mode) into <run-dir>/scores/egnexus_scores.parquet —
+       the genome-wide deliverable.
+    2. Concatenates per-chromosome held-out parquets into
+       <run-dir>/eval/holdout_predictions.parquet.
+    3. Runs the canonical evaluation (model vs the same labels used to train it)
+       and writes results to <run-dir>/eval/canonical/.
+    4. Computes feature importance averaged across all trained boosters.
 
 For evaluation against OTHER (pos, neg) label sets, use evaluate.py.
 
 Required arguments:
-    --run-dir  The run directory
+    --config  Training config YAML
 
 Usage:
-    python aggregate_and_eval.py --run-dir runs/my_first_run
+    python code/aggregate_and_eval.py --config configs/train_strict.yaml
 """
 
 import argparse
@@ -28,13 +28,13 @@ import numpy as np
 import pandas as pd
 import xgboost as xgb
 
-from _common import append_manifest
+from _common import append_manifest, load_config, require_keys, resolve_run_dir
 from evaluate import evaluate_predictions
 
 
 def parse_args():
-    p = argparse.ArgumentParser(description="Aggregate per-chromosome egNexus outputs and run canonical LOCO eval")
-    p.add_argument("--run-dir", required=True, help="Run directory")
+    p = argparse.ArgumentParser(description="Aggregate egNexus outputs and run canonical LOCO eval")
+    p.add_argument("--config", required=True, help="Training config YAML")
     return p.parse_args()
 
 
@@ -42,16 +42,19 @@ def main():
     args = parse_args()
     t0 = time.time()
 
-    run_dir    = Path(args.run_dir)
+    config = load_config(args.config)
+    require_keys(config, ["run_name"], args.config)
+    run_dir    = resolve_run_dir(config)
     scores_dir = run_dir / "scores"
     eval_dir   = run_dir / "eval"
     models_dir = run_dir / "models"
     eval_dir.mkdir(parents=True, exist_ok=True)
 
+    print(f"Run dir: {run_dir}")
     chrms = [f"chr{i}" for i in range(1, 23)]
 
     # 1. Aggregate genome-wide scores (if present)
-    print("=== Aggregating genome-wide scores ===")
+    print("\n=== Aggregating genome-wide scores ===")
     parts = []
     for chrm in chrms:
         pq = scores_dir / f"{chrm}_predictions.parquet"
@@ -145,10 +148,7 @@ def main():
     })
 
     print("\nAggregation complete.")
-    print(f"For cross-evaluation against other label sets, use evaluate.py.")
-    print(f"  python evaluate.py --scores {scores_dir / 'egnexus_scores.parquet'} \\")
-    print(f"                     --pos labels/OTHER_pos.txt --neg labels/OTHER_neg.txt \\")
-    print(f"                     --out {eval_dir / 'against_OTHER'}")
+    print("For cross-evaluation against other label sets, use evaluate.py with an eval config.")
 
 
 if __name__ == "__main__":

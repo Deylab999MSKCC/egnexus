@@ -12,24 +12,17 @@ For chromosome N (passed via --chrm):
 
 Required arguments:
     --chrm     Chromosome number 1..22
-    --run-dir  Run directory (must have training_set.parquet and best_params.json)
-    --feat     Feature matrix TSV (only loaded in full mode)
+    --config   Training config YAML (same one used for Steps 1 and 2)
 
-Default mode is FULL: trains models, evaluates on held-out, and produces
-genome-wide predictions for all chrN rows. This is what you want for
-producing the deliverable and enabling cross-evaluation.
-
-Use --eval-only to skip the feature-matrix read and the genome-wide
-prediction step. Faster — useful when iterating on hyperparameters or
-labels and you only care about LOCO metrics on the training labels.
+Reads `feat` from the config. Use --eval-only to skip the 9M-row feature
+matrix load and the genome-wide prediction (faster — for experimentation;
+held-out eval is still produced).
 
 Designed for SLURM array execution: 22 jobs, one per chromosome.
 
 Usage:
-    python loco_train_predict.py --chrm 1 --run-dir runs/A --feat data/feat.tsv
-    python loco_train_predict.py --chrm 1 --run-dir runs/A --feat data/feat.tsv --eval-only
-    # In a SLURM array:
-    python loco_train_predict.py --chrm $SLURM_ARRAY_TASK_ID --run-dir $RUN_DIR --feat $FEAT
+    python code/loco_train_predict.py --config configs/train_strict.yaml --chrm 1
+    python code/loco_train_predict.py --config configs/train_strict.yaml --chrm 1 --eval-only
 """
 
 import argparse
@@ -40,7 +33,7 @@ import numpy as np
 import pandas as pd
 import xgboost as xgb
 
-from _common import append_manifest, file_info
+from _common import append_manifest, file_info, load_config, require_keys, resolve_run_dir
 
 
 NON_FEATURE_COLS = {"chrm_gene_peak", "label", "chr"}
@@ -49,13 +42,12 @@ N_SEEDS = 5
 
 def parse_args():
     p = argparse.ArgumentParser(description="LOCO train + predict for one chromosome")
+    p.add_argument("--config",    required=True, help="Training config YAML")
     p.add_argument("--chrm",      type=int, required=True, help="Chromosome 1..22")
-    p.add_argument("--run-dir",   required=True, help="Run directory")
-    p.add_argument("--feat",      required=True, help="Feature matrix TSV")
     p.add_argument("--n-jobs",    type=int, default=4)
     p.add_argument("--eval-only", action="store_true",
-                   help="Skip the feature-matrix load and the genome-wide "
-                        "prediction. Faster — use for experimentation.")
+                   help="Skip feature-matrix load and genome-wide prediction. "
+                        "Faster — use for experimentation.")
     return p.parse_args()
 
 
@@ -63,10 +55,15 @@ def main():
     args = parse_args()
     t0 = time.time()
 
-    run_dir  = Path(args.run_dir)
+    config = load_config(args.config)
+    require_keys(config, ["run_name", "feat"], args.config)
+    run_dir   = resolve_run_dir(config)
+    feat_path = config["feat"]
+
     chrm_str = f"chr{args.chrm}"
     print(f"=== LOCO training + prediction for {chrm_str} ===")
     print(f"Run dir: {run_dir}")
+    print(f"Config:  {args.config}")
 
     model_dir  = run_dir / "models" / chrm_str
     scores_dir = run_dir / "scores"
@@ -113,8 +110,8 @@ def main():
         feat_chr = None
         X_feat_chr = None
     else:
-        print(f"\nLoading feature matrix from {args.feat}")
-        feat = pd.read_csv(args.feat, sep="\t")
+        print(f"\nLoading feature matrix from {feat_path}")
+        feat = pd.read_csv(feat_path, sep="\t")
         print(f"  total: {len(feat):,} rows")
         feat_chr = feat[feat["chrm_gene_peak"].str.startswith(f"{chrm_str}_")].copy()
         print(f"  {chrm_str}: {len(feat_chr):,} rows")
@@ -191,7 +188,7 @@ def main():
         "step":        "loco_train_predict",
         "chromosome":  args.chrm,
         "mode":        "eval_only" if args.eval_only else "full",
-        "feat":        file_info(args.feat) if not args.eval_only else None,
+        "feat":        file_info(feat_path) if not args.eval_only else None,
         "n_seeds":     N_SEEDS,
         "n_train":     int(len(df_train)),
         "n_holdout":   int(len(df_holdout)),

@@ -1,0 +1,35 @@
+# -----------------------------------------------------------------------------
+# egNexus evaluation config template (batch mode)
+#
+# Evaluate a single training run's genome-wide predictions against multiple
+# (pos, neg) label sets in one go. Each entry under label_sets becomes a
+# subdirectory under runs/<train_run>/eval/<name>/.
+#
+# Copy this file (e.g. configs/eval_strict_compare.yaml), edit the values,
+# then run:
+#     python code/evaluate.py --config configs/eval_strict_compare.yaml
+#
+# Prerequisite: the named training run must have been Step-3-trained in
+# FULL mode (not --eval-only), so it has genome-wide scores to evaluate.
+# -----------------------------------------------------------------------------
+
+# Which training run's predictions to evaluate.
+# Uses runs/<train_run>/scores/egnexus_scores.parquet.
+train_run: train_example
+
+# List of label sets to compare against. Each one produces:
+#     runs/<train_run>/eval/<name>/
+# with overall_metrics.json, per_chromosome_metrics.json, calibration.png,
+# evaluation_table.parquet, labels/{pos,neg}.txt copies, and manifest.json.
+label_sets:
+  - name: own_labels                       # evaluate against the same labels used to train
+    pos:  labels/example_pos.txt
+    neg:  labels/example_neg.txt
+
+  - name: other_label_set_a                # evaluate against a different label definition
+    pos:  labels/other_a_pos.txt
+    neg:  labels/other_a_neg.txt
+
+  - name: other_label_set_b
+    pos:  labels/other_b_pos.txt
+    neg:  labels/other_b_neg.txt

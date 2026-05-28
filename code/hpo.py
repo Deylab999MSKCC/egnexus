@@ -2,22 +2,20 @@
 """
 Step 2: Hyperparameter optimization with Optuna.
 
-Reads <run-dir>/training_set.parquet, runs 5-fold stratified CV with N
-Optuna trials, writes <run-dir>/best_params.json.
+Reads <run-dir>/training_set.parquet (where <run-dir> = runs/<config.run_name>/),
+runs Optuna HPO, writes <run-dir>/best_params.json.
 
-Required arguments:
-    --run-dir  Run directory containing training_set.parquet
+Config keys (all optional, with sensible defaults):
 
-Optional:
-    --trials   Number of Optuna trials (default 100)
-    --n-folds  K for stratified K-fold CV (default 5)
-    --metric   Objective: 'auprc' (default) or 'auroc'
-    --n-jobs   XGBoost threads per fit (default 4)
-    --seed     Sampler/fold/XGBoost seed during HPO (default 42)
+    hpo:
+      trials:  100          # number of Optuna trials
+      n_folds: 5            # K for stratified K-fold CV
+      metric:  auprc        # 'auprc' (default) or 'auroc'
+      n_jobs:  4            # XGBoost threads per fit
+      seed:    42           # sampler/fold/XGBoost seed during HPO
 
 Usage:
-    python hpo.py --run-dir runs/my_first_run
-    python hpo.py --run-dir runs/my_first_run --trials 200
+    python code/hpo.py --config configs/train_strict.yaml
 """
 
 import argparse
@@ -31,7 +29,7 @@ from sklearn.model_selection import StratifiedKFold
 from sklearn.metrics import average_precision_score, roc_auc_score
 import xgboost as xgb
 
-from _common import append_manifest
+from _common import append_manifest, load_config, require_keys, resolve_run_dir
 
 
 NON_FEATURE_COLS = {"chrm_gene_peak", "label", "chr"}
@@ -39,12 +37,7 @@ NON_FEATURE_COLS = {"chrm_gene_peak", "label", "chr"}
 
 def parse_args():
     p = argparse.ArgumentParser(description="Optuna HPO for egNexus")
-    p.add_argument("--run-dir", required=True, help="Run directory")
-    p.add_argument("--trials",  type=int, default=100)
-    p.add_argument("--n-folds", type=int, default=5)
-    p.add_argument("--metric",  choices=["auprc", "auroc"], default="auprc")
-    p.add_argument("--n-jobs",  type=int, default=4)
-    p.add_argument("--seed",    type=int, default=42)
+    p.add_argument("--config", required=True, help="Path to training config YAML")
     return p.parse_args()
 
 
@@ -91,13 +84,27 @@ def main():
     args = parse_args()
     t0 = time.time()
 
-    run_dir = Path(args.run_dir)
+    config = load_config(args.config)
+    require_keys(config, ["run_name"], args.config)
+    run_dir = resolve_run_dir(config)
+    hpo_cfg = config.get("hpo", {})
+
+    trials  = hpo_cfg.get("trials",  100)
+    n_folds = hpo_cfg.get("n_folds", 5)
+    metric  = hpo_cfg.get("metric",  "auprc")
+    n_jobs  = hpo_cfg.get("n_jobs",  4)
+    seed    = hpo_cfg.get("seed",    42)
+
+    if metric not in ("auprc", "auroc"):
+        raise ValueError(f"metric must be 'auprc' or 'auroc', got {metric!r}")
+
     train_path = run_dir / "training_set.parquet"
     if not train_path.exists():
         raise FileNotFoundError(
             f"{train_path} not found. Run prepare_training_data.py first."
         )
 
+    print(f"Run dir: {run_dir}")
     print(f"Loading training set from {train_path}")
     df = pd.read_parquet(train_path)
     feature_cols = [c for c in df.columns if c not in NON_FEATURE_COLS]
@@ -106,27 +113,26 @@ def main():
     print(f"  rows: {len(df):,}, features: {len(feature_cols)}")
     print(f"  positives: {(y==1).sum():,}, negatives: {(y==0).sum():,}")
 
-    print(f"\nRunning Optuna: {args.trials} trials, "
-          f"{args.n_folds}-fold CV, metric={args.metric}")
+    print(f"\nRunning Optuna: {trials} trials, {n_folds}-fold CV, metric={metric}, seed={seed}")
 
     optuna.logging.set_verbosity(optuna.logging.WARNING)
-    sampler = optuna.samplers.TPESampler(seed=args.seed)
+    sampler = optuna.samplers.TPESampler(seed=seed)
     study = optuna.create_study(direction="maximize", sampler=sampler)
-    obj = make_objective(X, y, args.n_folds, args.metric, args.n_jobs, args.seed)
+    obj = make_objective(X, y, n_folds, metric, n_jobs, seed)
 
     last_print = [time.time()]
     def callback(study, trial):
         n = len(study.trials)
-        if n % 10 == 0 or n == args.trials:
+        if n % 10 == 0 or n == trials:
             now = time.time()
-            print(f"  trial {n:3d}/{args.trials}: "
+            print(f"  trial {n:3d}/{trials}: "
                   f"best so far = {study.best_value:.4f}  "
                   f"({now - last_print[0]:.1f}s since last print)")
             last_print[0] = now
 
-    study.optimize(obj, n_trials=args.trials, callbacks=[callback])
+    study.optimize(obj, n_trials=trials, callbacks=[callback])
 
-    print(f"\nBest CV {args.metric}: {study.best_value:.4f}")
+    print(f"\nBest CV {metric}: {study.best_value:.4f}")
     print("Best params:")
     for k, v in sorted(study.best_params.items()):
         print(f"  {k} = {v}")
@@ -134,10 +140,10 @@ def main():
     out = {
         "best_params":   study.best_params,
         "best_score":    float(study.best_value),
-        "metric":        args.metric,
-        "n_trials":      args.trials,
-        "n_folds":       args.n_folds,
-        "seed":          args.seed,
+        "metric":        metric,
+        "n_trials":      trials,
+        "n_folds":       n_folds,
+        "seed":          seed,
         "feature_count": len(feature_cols),
         "fixed_params": {
             "objective":   "binary:logistic",
@@ -165,10 +171,10 @@ def main():
     append_manifest(run_dir, {
         "step": "hpo",
         "config": {
-            "trials":  args.trials,
-            "n_folds": args.n_folds,
-            "metric":  args.metric,
-            "seed":    args.seed,
+            "trials":  trials,
+            "n_folds": n_folds,
+            "metric":  metric,
+            "seed":    seed,
         },
         "best_score":  float(study.best_value),
         "best_params": study.best_params,
