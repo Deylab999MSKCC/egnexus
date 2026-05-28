@@ -11,10 +11,18 @@
 
 # ============================================================================
 # SLURM array job: trains one chromosome per array task (1..22).
-# Submit with:   sbatch submit_loco.sbatch
 #
-# Adjust the partition, time, memory, and CPU counts to match iris' setup.
-# `--cpus-per-task` is also passed to XGBoost as the thread count.
+# Two modes:
+#   - DEFAULT (this file as-is): full run. Trains + held-out eval +
+#     genome-wide prediction. ~5-15 min per task, ~10 GB RAM peak per task.
+#   - EVAL ONLY: append `--eval-only` to the python invocation below for fast
+#     experimentation (~30 sec per task, <2 GB RAM). Skips reading the large
+#     9.2M-row feature-matrix TSV (features for the ~10K labeled rows are
+#     already in training_set.parquet) and skips the genome-wide prediction.
+#     Only writes eval/chrN_holdout.parquet.
+#
+# Submit with:   sbatch submit_loco.sbatch
+# Adjust partition, time, memory, CPUs to match your cluster.
 # ============================================================================
 
 set -euo pipefail
@@ -28,6 +36,7 @@ mkdir -p /data1/deyk/berk/egnexus/logs
 
 echo "=== chr${SLURM_ARRAY_TASK_ID} on $(hostname) at $(date) ==="
 python "${CODE_DIR}/loco_train_predict.py" \
-    --chrm  "${SLURM_ARRAY_TASK_ID}" \
+    --chrm   "${SLURM_ARRAY_TASK_ID}" \
     --n-jobs "${SLURM_CPUS_PER_TASK}"
+    # add `--eval-only` above for fast experimentation runs
 echo "=== Done at $(date) ==="

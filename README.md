@@ -43,20 +43,55 @@ A small subset (~10K) has CRISPRi-derived labels.
   feature matrix, in two formats: a TSV per chromosome and a consolidated
   parquet.
 
-**Why LOCO?** Each (gene, peak) pair on the same chromosome shares regional
-context — accessibility patterns, regulatory motifs, distance distributions.
-If we used a random train/test split, two examples from the same chromosome
-could end up in different splits, and the model would benefit from
-chromosome-specific patterns it picked up during training when evaluated on
-the test side. That inflates apparent performance.
+### How evaluation works (no leakage)
 
-LOCO eliminates this: we train on 21 chromosomes and evaluate on the
-held-out one. The model has never seen *anything* from the held-out
-chromosome, so its predictions there are an honest measure of how it will
-generalize to the unlabeled genome. We do this 22 times (one per
-chromosome), so every labeled row gets a held-out prediction from a model
-that didn't see its chromosome. Both the training procedure AND the
-evaluation use the same split scheme.
+For each chromosome N from 1 to 22, one round happens:
+
+1. **Training data** = labeled rows where `chr ≠ N` (all other 21 chromosomes' labels).
+2. **Held-out test data** = labeled rows where `chr == N` (this chromosome's labels).
+3. Train the 5-seed XGBoost ensemble on the **training data only**.
+4. Predict on the held-out test data.
+5. Save those held-out predictions (we have the true labels; metrics are computed in Step 4).
+
+We do this 22 times. Every labeled row ends up in the held-out test set
+**exactly once** — when its own chromosome is the one being held out. So every
+labeled row gets a prediction from a model that did not see it during training.
+That's why there's no leakage: when the model predicts on chr5 labels, it was
+trained on chrs 1,2,3,4,6,7,...,22 — never on chr5.
+
+After all 22 rounds, the held-out predictions are pooled into one big table
+(~10K rows). AUROC, AUPRC, etc. are computed on that pooled table. Per-chromosome
+metrics are computed separately for each chromosome's held-out batch.
+
+### Genome-wide scoring vs evaluation
+
+These are two **independent** outputs produced by the same trained models:
+
+- **Evaluation**: predictions on the small set of *labeled* held-out rows
+  (~500 per chromosome, ~10K total). Used to compute AUROC, AUPRC, etc.
+- **Genome-wide scores**: predictions on **all** rows of the feature matrix
+  (~9.2M total, ~400K per chromosome). Used as the final deliverable — every
+  candidate (gene, peak) pair gets a score, including the millions without
+  labels.
+
+Both come from the same model: for chromosome N, the model trained on chr ≠ N
+predicts on (a) the labeled chr N rows → eval, and (b) every chr N row in the
+feature matrix → deliverable.
+
+During experimentation (trying label sets, HPO settings), you usually only
+need the eval. Run Step 3 with `--eval-only` to skip the slow genome-wide
+prediction. Once you're happy with the setup, run Step 3 again without the
+flag to produce the genome-wide deliverable.
+
+### Why LOCO at all (vs random splits)
+
+Each (gene, peak) pair on the same chromosome shares regional context —
+accessibility patterns, regulatory motifs, distance distributions. If we used
+random train/test splits, two examples from the same chromosome could end up
+in different splits, and the model could exploit chromosome-specific patterns
+it picked up during training when evaluated on the test side. That inflates
+apparent performance. LOCO eliminates this by guaranteeing the test chromosome
+is genuinely unseen.
 
 ---
 
@@ -66,7 +101,7 @@ evaluation use the same split scheme.
 
 | File | Path (default) | Description |
 | --- | --- | --- |
-| Feature matrix | `egNexus_cp_de_featureset.txt` | 9,227,987 rows × 35 features. First column = `chrm_gene_peak` identifier. |
+| Feature matrix | `/data1/deyk/fabiha/copied/20241009_renhe_multiome/DE48h_e2g_results/de/features/egNexus_cp_de_featureset.txt` | 9,227,987 rows × 35 features. First column = `chrm_gene_peak` identifier. |
 | POS labels | `/data1/deyk/berk/egnexus/pos.txt` (default) | Positive trios, one per line, no header. |
 | NEG labels | `/data1/deyk/berk/egnexus/neg.txt` (default) | Negative trios, one per line, no header. |
 
@@ -103,7 +138,7 @@ respective upstream tool did not score that (gene, peak) link. XGBoost treats
 ## Quick start
 
 ```bash
-# (0) On iris — create the conda environment
+# (0) Create the conda environment
 conda env create -f environment.yml
 conda activate egnexus
 
@@ -112,17 +147,33 @@ mkdir -p /data1/deyk/berk/egnexus/code
 cp *.py *.sbatch /data1/deyk/berk/egnexus/code/
 
 # (1) Build the training set (~2 min)
-python prepare_training_data.py
+python prepare_training_data.py --pos pos.txt --neg neg.txt
 
 # (2) Hyperparameter tuning (~30 min, single machine)
 python hpo.py
+```
 
-# (3) LOCO training (22 jobs in parallel, ~15 min wall time)
+**Experimentation phase — fast LOCO eval only, no genome-wide scoring:**
+
+```bash
+# (3a) Eval-only LOCO. ~30 sec per chromosome, ~1-2 min wall time total.
+# Edit submit_loco.sbatch to append `--eval-only` to the python call, then:
 sbatch /data1/deyk/berk/egnexus/code/submit_loco.sbatch
 
-# wait for the SLURM array to finish, then:
+# (4a) Aggregate + look at metrics
+python aggregate_and_eval.py
+# Inspect eval/overall_metrics.json. If you don't like it, change the label
+# files or HPO settings and re-run from Step 1.
+```
 
-# (4) Aggregate + evaluate (~5 min)
+**Deliverable phase — once you're happy with the eval:**
+
+```bash
+# (3b) Full LOCO with genome-wide scoring. ~10 min per chromosome.
+# Remove `--eval-only` from submit_loco.sbatch, then:
+sbatch /data1/deyk/berk/egnexus/code/submit_loco.sbatch
+
+# (4b) Aggregate everything (scores + eval)
 python aggregate_and_eval.py
 ```
 
@@ -230,39 +281,50 @@ fixed params, with a record of search ranges and metric used.
 
 ### Step 3 — LOCO training + prediction
 
-**Script:** `loco_train_predict.py --chrm <N>`
+**Script:** `loco_train_predict.py --chrm <N>` (one chromosome per invocation)
+
+**Two modes:**
+- **Full run** (default): train + held-out eval + genome-wide score. ~5-15 min
+  per chromosome. Use this when you want the genome-wide deliverable.
+- **Eval-only** (`--eval-only`): train + held-out eval. Skips reading the
+  large 9.2M-row feature-matrix TSV (the features for labeled rows are already
+  in `training_set.parquet` from Step 1), and skips the genome-wide score
+  files. ~30 sec per chromosome. Use this during experimentation when you only
+  care about LOCO metrics.
 
 **What it does** (per chromosome N):
 
 1. Loads `training_set.parquet` and `best_params.json`.
-2. Builds train set = labeled rows where `chr != chrN`. Held-out validation set
-   = labeled rows where `chr == chrN`.
-3. Loads the full feature matrix, filters to rows where the trio starts with
-   `chrN_` (~30K–400K rows per chromosome).
+2. Builds train set = labeled rows where `chr != chrN`. Held-out set = labeled
+   rows where `chr == chrN`.
+3. (Full mode only) Loads the full feature matrix and filters to rows where
+   the trio starts with `chrN_` (~30K–400K rows per chromosome).
 4. Trains 5 XGBoost models with `random_state` ∈ {1, 2, 3, 4, 5}. Each model
    sees the same data but XGBoost's internal stochasticity (subsample,
    colsample_bytree) produces slightly different trees.
 5. Each model is saved as a portable JSON booster file.
-6. For each model, predict probabilities on the held-out labeled rows AND on
-   every chrN feature-matrix row.
+6. For each model, predict probabilities on the held-out labeled rows. In full
+   mode, also predict on every chrN feature-matrix row.
 7. Average the 5 predictions; compute std as a per-row confidence estimate.
 
 **Outputs per chromosome:**
 
-- `models/chrN/seed{1..5}.json` — 5 booster JSONs
-- `scores/egNexus_DE.chrN.txt` — TSV with columns `chrm_gene_peak\tegNexus`
-  (the mean of the 5 seed predictions)
-- `scores/chrN_predictions.parquet` — columns `chrm_gene_peak`,
-  `score_mean`, `score_std` for every chrN row
-- `eval/chrN_holdout.parquet` — labeled chrN rows with `label`, `score_mean`,
-  `score_std`
+| File | Written when | Description |
+| --- | --- | --- |
+| `models/chrN/seed{1..5}.json` | Always | 5 booster JSONs |
+| `eval/chrN_holdout.parquet` | Always | Labeled chrN rows with `label`, `score_mean`, `score_std` |
+| `scores/egNexus_DE.chrN.txt` | Full mode only | TSV with `chrm_gene_peak\tegNexus` for every chrN row |
+| `scores/chrN_predictions.parquet` | Full mode only | `chrm_gene_peak`, `score_mean`, `score_std` for every chrN row |
 
 **Submitted as a SLURM array job:** `submit_loco.sbatch`. 22 array tasks
 (one per chromosome) launch in parallel. Per-task resources: 4 CPUs, 16 GB
-RAM, 2-hour walltime.
+RAM, 2-hour walltime. To switch between modes, edit the `python` invocation
+inside the sbatch script — add or remove the `--eval-only` flag.
 
-**Runtime per task:** ~5–15 minutes (most of the time is loading the 9.2M-row
-feature matrix; training 5 XGBoost models on ~9K rows takes seconds each).
+**Runtime per task:**
+- Full mode: ~5-15 minutes (most of the time is loading the 9.2M-row feature
+  matrix; training 5 XGBoost models on ~9K rows takes seconds each).
+- Eval-only: ~30 seconds.
 
 **Why a SLURM array:** each chromosome is independent — perfectly
 parallelizable. Wall-clock for the whole step ≈ one task's runtime if the

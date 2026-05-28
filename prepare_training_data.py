@@ -39,7 +39,7 @@ def parse_args():
                    help="Positive trios file (one trio per line, no header)")
     p.add_argument("--neg",  default="/data1/deyk/berk/egnexus/neg.txt",
                    help="Negative trios file (one trio per line, no header)")
-    p.add_argument("--feat", default="/data1/deyk/fabiha/copied/20241009_renhe_multiome/DE48h_e2g_results/de/features/egNexus_cp_de_featureset.txt",
+    p.add_argument("--feat", default="/data1/deyk/berk/egnexus/data/egNexus_cp_de_featureset.txt",
                    help="Feature matrix TSV")
     p.add_argument("--out",  default="/data1/deyk/berk/egnexus/training_set.parquet",
                    help="Output parquet file")

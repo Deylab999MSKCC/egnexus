@@ -50,21 +50,24 @@ def main():
 
     chrms = [f"chr{i}" for i in range(1, 23)]
 
-    # ---------- Aggregate genome-wide scores ----------
+    # ---------- Aggregate genome-wide scores (if present) ----------
     print("=== Aggregating genome-wide scores ===")
     parts = []
     for chrm in chrms:
         pq = scores_dir / f"{chrm}_predictions.parquet"
         if not pq.exists():
-            print(f"  MISSING: {pq}")
             continue
         df = pd.read_parquet(pq)
         parts.append(df)
         print(f"  {chrm}: {len(df):,} rows")
-    all_scores = pd.concat(parts, ignore_index=True)
-    out = scores_dir / "egnexus_scores.parquet"
-    all_scores.to_parquet(out, index=False)
-    print(f"  -> {out}  ({len(all_scores):,} total rows)")
+    if parts:
+        all_scores = pd.concat(parts, ignore_index=True)
+        out = scores_dir / "egnexus_scores.parquet"
+        all_scores.to_parquet(out, index=False)
+        print(f"  -> {out}  ({len(all_scores):,} total rows)")
+    else:
+        print("  no genome-wide score files found — skipping "
+              "(this is normal for eval-only runs)")
 
     # ---------- Aggregate held-out predictions ----------
     print("\n=== Aggregating held-out predictions ===")
