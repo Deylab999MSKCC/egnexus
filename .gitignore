@@ -1,0 +1,27 @@
+# Pipeline outputs
+runs/*/
+logs/
+
+# Python
+__pycache__/
+*.pyc
+*.pyo
+.pytest_cache/
+*.egg-info/
+
+# Conda env files (sometimes created locally)
+.conda/
+
+# OS / editor noise
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# Large data files — users should symlink, not commit
+data/*.txt
+data/*.tsv
+data/*.parquet
+# Keep the README in data/ tracked
+!data/README.md

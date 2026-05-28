@@ -2,20 +2,22 @@
 """
 Step 2: Hyperparameter optimization with Optuna.
 
-Runs N Optuna trials with stratified K-fold CV on the labeled training set.
-Each trial samples a set of XGBoost hyperparameters, trains K folds, and
-returns the mean AUPRC (default) or AUROC across folds.
+Reads <run-dir>/training_set.parquet, runs 5-fold stratified CV with N
+Optuna trials, writes <run-dir>/best_params.json.
 
-This is standard K-fold CV, NOT LOCO — that comes in Step 3. The chosen
-parameters are used for all 22 LOCO folds.
+Required arguments:
+    --run-dir  Run directory containing training_set.parquet
+
+Optional:
+    --trials   Number of Optuna trials (default 100)
+    --n-folds  K for stratified K-fold CV (default 5)
+    --metric   Objective: 'auprc' (default) or 'auroc'
+    --n-jobs   XGBoost threads per fit (default 4)
+    --seed     Sampler/fold/XGBoost seed during HPO (default 42)
 
 Usage:
-    python hpo.py                       # 100 trials, AUPRC, 5-fold CV
-    python hpo.py --trials 200          # more trials
-    python hpo.py --metric auroc        # use AUROC instead
-
-Output:
-    best_params.json
+    python hpo.py --run-dir runs/my_first_run
+    python hpo.py --run-dir runs/my_first_run --trials 200
 """
 
 import argparse
@@ -29,29 +31,24 @@ from sklearn.model_selection import StratifiedKFold
 from sklearn.metrics import average_precision_score, roc_auc_score
 import xgboost as xgb
 
+from _common import append_manifest
+
 
 NON_FEATURE_COLS = {"chrm_gene_peak", "label", "chr"}
 
 
 def parse_args():
     p = argparse.ArgumentParser(description="Optuna HPO for egNexus")
-    p.add_argument("--train",   default="/data1/deyk/berk/egnexus/training_set.parquet")
-    p.add_argument("--out",     default="/data1/deyk/berk/egnexus/best_params.json")
-    p.add_argument("--trials",  type=int, default=100,
-                   help="number of Optuna trials")
-    p.add_argument("--n-folds", type=int, default=5,
-                   help="K for stratified K-fold CV")
-    p.add_argument("--metric",  choices=["auprc", "auroc"], default="auprc",
-                   help="objective to maximise (auprc recommended for imbalanced)")
-    p.add_argument("--n-jobs",  type=int, default=4,
-                   help="XGBoost threads per fit")
-    p.add_argument("--seed",    type=int, default=42,
-                   help="seed for sampler / fold split / xgboost during HPO")
+    p.add_argument("--run-dir", required=True, help="Run directory")
+    p.add_argument("--trials",  type=int, default=100)
+    p.add_argument("--n-folds", type=int, default=5)
+    p.add_argument("--metric",  choices=["auprc", "auroc"], default="auprc")
+    p.add_argument("--n-jobs",  type=int, default=4)
+    p.add_argument("--seed",    type=int, default=42)
     return p.parse_args()
 
 
 def make_objective(X, y, n_folds, metric, n_jobs, seed):
-    """Closure returning an Optuna objective function."""
     skf = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=seed)
     folds = list(skf.split(X, y))
 
@@ -63,11 +60,10 @@ def make_objective(X, y, n_folds, metric, n_jobs, seed):
             "verbosity":         0,
             "n_jobs":            n_jobs,
             "random_state":      seed,
-            # ---- Searched ----
             "learning_rate":     trial.suggest_float("learning_rate", 0.01, 0.3, log=True),
-            "max_depth":         trial.suggest_int  ("max_depth", 3, 10),
-            "n_estimators":      trial.suggest_int  ("n_estimators", 50, 500),
-            "min_child_weight":  trial.suggest_int  ("min_child_weight", 1, 15),
+            "max_depth":         trial.suggest_int("max_depth", 3, 10),
+            "n_estimators":      trial.suggest_int("n_estimators", 50, 500),
+            "min_child_weight":  trial.suggest_int("min_child_weight", 1, 15),
             "gamma":             trial.suggest_float("gamma", 0.0, 5.0),
             "subsample":         trial.suggest_float("subsample", 0.5, 1.0),
             "colsample_bytree":  trial.suggest_float("colsample_bytree", 0.5, 1.0),
@@ -95,26 +91,29 @@ def main():
     args = parse_args()
     t0 = time.time()
 
-    print(f"Loading training set from {args.train}")
-    df = pd.read_parquet(args.train)
+    run_dir = Path(args.run_dir)
+    train_path = run_dir / "training_set.parquet"
+    if not train_path.exists():
+        raise FileNotFoundError(
+            f"{train_path} not found. Run prepare_training_data.py first."
+        )
+
+    print(f"Loading training set from {train_path}")
+    df = pd.read_parquet(train_path)
     feature_cols = [c for c in df.columns if c not in NON_FEATURE_COLS]
     X = df[feature_cols]
     y = df["label"]
     print(f"  rows: {len(df):,}, features: {len(feature_cols)}")
     print(f"  positives: {(y==1).sum():,}, negatives: {(y==0).sum():,}")
-    print(f"  class ratio: 1 : {(y==0).sum() / max(1,(y==1).sum()):.2f}")
 
     print(f"\nRunning Optuna: {args.trials} trials, "
           f"{args.n_folds}-fold CV, metric={args.metric}")
 
-    # Quieter logging so SLURM output stays readable
     optuna.logging.set_verbosity(optuna.logging.WARNING)
-
     sampler = optuna.samplers.TPESampler(seed=args.seed)
     study = optuna.create_study(direction="maximize", sampler=sampler)
     obj = make_objective(X, y, args.n_folds, args.metric, args.n_jobs, args.seed)
 
-    # Print progress every 10 trials
     last_print = [time.time()]
     def callback(study, trial):
         n = len(study.trials)
@@ -140,7 +139,7 @@ def main():
         "n_folds":       args.n_folds,
         "seed":          args.seed,
         "feature_count": len(feature_cols),
-        "fixed_params":  {
+        "fixed_params": {
             "objective":   "binary:logistic",
             "eval_metric": "aucpr",
             "tree_method": "hist",
@@ -158,10 +157,24 @@ def main():
             "scale_pos_weight": "float [1.0, 5.0]",
         },
     }
-    Path(args.out).parent.mkdir(parents=True, exist_ok=True)
-    with open(args.out, "w") as f:
+    out_path = run_dir / "best_params.json"
+    with open(out_path, "w") as f:
         json.dump(out, f, indent=2)
-    print(f"\nWrote {args.out}")
+    print(f"\nWrote {out_path}")
+
+    append_manifest(run_dir, {
+        "step": "hpo",
+        "config": {
+            "trials":  args.trials,
+            "n_folds": args.n_folds,
+            "metric":  args.metric,
+            "seed":    args.seed,
+        },
+        "best_score":  float(study.best_value),
+        "best_params": study.best_params,
+        "outputs":     {"best_params": "best_params.json"},
+        "wall_time_seconds": time.time() - t0,
+    })
     print(f"Total time: {time.time()-t0:.1f}s")
 
 
