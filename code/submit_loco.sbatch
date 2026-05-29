@@ -10,42 +10,39 @@
 #SBATCH --error=logs/loco_chr%a_%j.err
 
 # =============================================================================
-# egNexus LOCO training — SLURM array job (one task per chromosome).
+# egNexus LOCO training - SLURM array job
 #
-# Submit with the config path as a positional argument:
-#     sbatch code/submit_loco.sbatch configs/train_strict.yaml
+# Edit the three variables below for your run, then submit with:
+#     sbatch code/submit_loco.sbatch
 #
-# For fast experimentation (skip the 9M-row feature matrix load + genome-wide
-# scoring), also pass --eval-only:
-#     sbatch code/submit_loco.sbatch configs/train_strict.yaml --eval-only
+# Each array task trains ONE chromosome's models and produces ONE chromosome's
+# scores. All 22 tasks run independently and in parallel.
 # =============================================================================
 
-set -euo pipefail
+# --- EDIT THESE ---
+RUN_DIR=runs/my_first_run                              # output dir for this run
+FEAT=data/egNexus_cp_de_featureset.txt                 # path to feature matrix TSV
+EVAL_ONLY=""                                           # set to "--eval-only" for fast experimentation (skips genome-wide prediction)
+# --- END EDIT ---
 
-CONFIG="${1:-}"
-EXTRA_ARGS="${@:2}"
-if [ -z "$CONFIG" ]; then
-    echo "Usage: sbatch $0 <path/to/config.yaml> [--eval-only]" >&2
-    exit 1
-fi
-
-# Conda activation — adjust this path if your conda lives elsewhere
-# example: source ~/miniconda3/etc/profile.d/conda.sh
-
-source ~/miniforge3/etc/profile.d/conda.sh
+# Conda activation - adjust this path if your conda lives elsewhere
+source ~/miniconda3/etc/profile.d/conda.sh
 conda activate egnexus
 
+# Find this script's directory so we can locate the python script
 CODE_DIR=$(dirname "$(realpath "$0")")
 mkdir -p logs
 
 echo "=== chr${SLURM_ARRAY_TASK_ID} on $(hostname) at $(date) ==="
-echo "Config: $CONFIG"
-echo "Extra:  $EXTRA_ARGS"
+echo "Run dir:        $RUN_DIR"
+echo "Feature matrix: $FEAT"
+echo "Mode:           ${EVAL_ONLY:-full}"
 
 python "$CODE_DIR/loco_train_predict.py" \
-    --config "$CONFIG" \
-    --chrm   "$SLURM_ARRAY_TASK_ID" \
-    --n-jobs "$SLURM_CPUS_PER_TASK" \
-    $EXTRA_ARGS
+    --chrm    "$SLURM_ARRAY_TASK_ID" \
+    --run-dir "$RUN_DIR" \
+    --feat    "$FEAT" \
+    --n-jobs  "$SLURM_CPUS_PER_TASK" \
+    $EVAL_ONLY
 
 echo "=== Done at $(date) ==="
