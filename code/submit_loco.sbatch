@@ -30,7 +30,9 @@ if [ -z "$CONFIG" ]; then
 fi
 
 # Conda activation — adjust this path if your conda lives elsewhere
-source ~/miniconda3/etc/profile.d/conda.sh
+# example: source ~/miniconda3/etc/profile.d/conda.sh
+
+source ~/miniforge3/etc/profile.d/conda.sh
 conda activate egnexus
 
 CODE_DIR=$(dirname "$(realpath "$0")")

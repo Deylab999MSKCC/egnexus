@@ -23,5 +23,7 @@ __pycache__/
 data/*.txt
 data/*.tsv
 data/*.parquet
+labels/
+
 # Keep the README in data/ tracked
 !data/README.md
