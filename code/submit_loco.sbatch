@@ -23,10 +23,6 @@
 
 set -euo pipefail
 
-# SLURM copies the sbatch script to a staging directory and runs it from
-# there — so $0 inside the script points at the staged copy, not the
-# original. Switch back to the submit directory so relative paths
-# (configs/..., code/..., labels/..., data/...) resolve as the user expects.
 cd "$SLURM_SUBMIT_DIR"
 
 CONFIG="${1:-}"
@@ -37,7 +33,9 @@ if [ -z "$CONFIG" ]; then
 fi
 
 # Conda activation — adjust this path if your conda lives elsewhere
-source ~/miniconda3/etc/profile.d/conda.sh
+# ie source ~/miniconda3/etc/profile.d/conda.sh
+
+source ~/miniforge3/etc/profile.d/conda.sh
 conda activate egnexus
 
 mkdir -p logs
