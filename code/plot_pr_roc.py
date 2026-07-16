@@ -39,6 +39,15 @@ Writes:
     metrics_summary.csv      AUROC / AUPRC / baseline / counts per run
     manifest.json            inputs + outputs
 
+OVERLAPPING LABEL SETS
+    A trio may appear in both the pos and neg file (an intended, supported
+    label design). In that case the run's held-out predictions contain that
+    trio as two rows — label 1 and label 0 — with identical scores. Scoring
+    both rows would pit the same prediction against opposite truths, forcing
+    guaranteed errors that deflate AUROC/AUPRC. load_holdout() therefore
+    collapses duplicate trios to one row each, POSITIVE winning, matching the
+    rule used in evaluate.py. For non-overlapping runs this is a no-op.
+
 NOTE ON INTERPRETATION
     AUPRC is only comparable across curves whose baselines (positive rate)
     match. Curves that differ in negative sampling have different baselines,
@@ -116,7 +125,12 @@ def detect_score_col(df, path):
 
 def load_holdout(run, runs_dir=Path("runs")):
     """
-    Load one run's held-out LOCO predictions.
+    Load one run's held-out LOCO predictions, one row per trio.
+
+    Overlapping label sets put a trio in the file twice (label 1 and label 0,
+    identical scores). Duplicate trios are collapsed here with a POSITIVE-wins
+    rule so metrics score each trio exactly once, consistent with
+    evaluate.py. For non-overlapping runs nothing is collapsed.
 
     Returns (DataFrame, score_col, path) or raises FileNotFoundError.
     """
@@ -142,6 +156,18 @@ def load_holdout(run, runs_dir=Path("runs")):
     for c in ("label", "chrm_gene_peak"):
         if c not in df.columns:
             raise ValueError(f"{ho_path} is missing required column {c!r}")
+
+    # Collapse duplicate trios (positive wins), matching evaluate.py. A trio's
+    # duplicate rows carry identical scores, so the retained row is correct.
+    n_before = len(df)
+    df = (df.sort_values("label", ascending=False)
+            .drop_duplicates("chrm_gene_peak", keep="first")
+            .reset_index(drop=True))
+    n_collapsed = n_before - len(df)
+    if n_collapsed > 0:
+        print(f"  collapsed {n_collapsed:,} duplicate trio row(s) "
+              f"(overlapping pos/neg intended; positive label wins)")
+
     return df, score_col, ho_path
 
 
@@ -262,7 +288,7 @@ def run_comparison(runs, out_dir, runs_dir="runs", title=None):
             print(f"  SKIPPED: {e}")
             continue
 
-        print(f"  {len(df):,} held-out labeled rows  (score column: {score_col})")
+        print(f"  {len(df):,} held-out labeled trios  (score column: {score_col})")
         try:
             m = compute_metrics(df["label"].values, df[score_col].values)
         except ValueError as e:

@@ -49,6 +49,18 @@ Batch mode additionally writes, at runs/<train_run>/eval/:
     pr_roc_<name>.png/.pdf   all label sets on one PR panel and one ROC panel
     summary.json
 
+OVERLAPPING LABEL SETS
+    A trio may appear in BOTH the pos and neg file (this is an intended,
+    supported label design). For metrics, each trio must be scored exactly
+    ONCE, otherwise the label/score self-merge multiplies rows (2x2 for a
+    trio duplicated on both sides) and forces guaranteed errors that deflate
+    AUPRC and inflate the baseline. This module resolves overlaps with a
+    POSITIVE-WINS rule: after merging labels with scores, duplicate trios are
+    collapsed to a single row keeping the maximum label (1 over 0). A trio's
+    duplicate rows carry identical scores (same features -> same prediction),
+    so the retained row's score is correct. For non-overlapping label sets
+    this is a no-op.
+
 NOTE ON INTERPRETATION
     The combined figure is ONE MODEL scored against SEVERAL label sets. Those
     label sets generally have different baselines (positive rates), and AUPRC
@@ -86,8 +98,16 @@ def evaluate_predictions(preds_df, labels_df, outdir, score_col="score_mean", ti
     """
     Compute metrics, save outputs, return (overall metrics dict, merged table).
 
-    The merged table has ['chrm_gene_peak', 'label', score_col, 'chr'] and is
-    returned so callers can draw combined figures without re-merging.
+    Overlapping label sets are supported: if a trio appears in both pos and
+    neg (and/or is duplicated in the predictions), it is collapsed to a single
+    row after merging, POSITIVE label winning. A trio's duplicate rows share
+    the same score (identical features -> identical prediction), so the
+    retained row carries the correct score. For non-overlapping label sets no
+    rows are collapsed.
+
+    The merged table has ['chrm_gene_peak', 'label', score_col, 'chr'] with one
+    row per trio and is returned so callers can draw combined figures without
+    re-merging.
 
     Args:
         preds_df: DataFrame with ['chrm_gene_peak', score_col].
@@ -104,13 +124,27 @@ def evaluate_predictions(preds_df, labels_df, outdir, score_col="score_mean", ti
         cols_needed.append("score_std")
     merged = labels_df.merge(preds_df[cols_needed], on="chrm_gene_peak", how="inner")
 
-    n_label_rows = len(labels_df)
-    n_matched    = len(merged)
-    n_missing    = n_label_rows - n_matched
+    # --- Collapse duplicate trios to one row each (POSITIVE wins) -------------
+    # A trio in both pos and neg (intended overlap), or duplicated in the
+    # predictions file, otherwise produces multiple merged rows for the same
+    # trio. Sort label descending and keep the first occurrence per trio so a
+    # trio that is positive anywhere is scored as positive exactly once.
+    n_rows_before_dedup = len(merged)
+    merged = (merged.sort_values("label", ascending=False)
+                    .drop_duplicates("chrm_gene_peak", keep="first")
+                    .reset_index(drop=True))
+    n_collapsed = n_rows_before_dedup - len(merged)
 
+    n_unique_label_trios = int(labels_df["chrm_gene_peak"].nunique())
+    n_matched = len(merged)
+    n_missing = n_unique_label_trios - n_matched
+
+    if n_collapsed > 0:
+        print(f"  collapsed {n_collapsed:,} duplicate row(s) to one per trio "
+              f"(overlapping pos/neg intended; positive label wins)")
     if n_missing > 0:
-        print(f"  WARNING: {n_missing:,} label rows not found in predictions; "
-              f"evaluating on {n_matched:,} matched rows")
+        print(f"  WARNING: {n_missing:,} label trio(s) not found in predictions; "
+              f"evaluating on {n_matched:,} matched trios")
 
     if n_matched == 0:
         raise ValueError("No label rows matched the predictions.")
@@ -127,15 +161,16 @@ def evaluate_predictions(preds_df, labels_df, outdir, score_col="score_mean", ti
         "n_pos":   int(y.sum()),
         "n_neg":   int(len(y) - y.sum()),
         "baseline": float(y.sum()) / len(y),
-        "n_label_rows_total":                    int(n_label_rows),
-        "n_label_rows_missing_from_predictions": int(n_missing),
+        "n_unique_label_trios":                    n_unique_label_trios,
+        "n_label_trios_missing_from_predictions":  int(n_missing),
+        "n_duplicate_rows_collapsed":              int(n_collapsed),
         "AUROC":   float(roc_auc_score(y, s)),
         "AUPRC":   float(average_precision_score(y, s)),
         "Brier":   float(brier_score_loss(y, s)),
         "score_column": score_col,
     }
 
-    print(f"  matched: {n_matched:,} rows  ({overall['n_pos']:,} pos, {overall['n_neg']:,} neg)")
+    print(f"  matched: {n_matched:,} trios  ({overall['n_pos']:,} pos, {overall['n_neg']:,} neg)")
     print(f"  baseline: {overall['baseline']:.4f}")
     print(f"  AUROC: {overall['AUROC']:.4f}")
     print(f"  AUPRC: {overall['AUPRC']:.4f}")
