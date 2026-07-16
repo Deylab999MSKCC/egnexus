@@ -1,6 +1,6 @@
 #!/bin/bash
 #SBATCH --job-name=egnexus_loco
-#SBATCH --partition=cpu
+#SBATCH --partition=preemptable
 #SBATCH --array=1-22
 #SBATCH --ntasks=1
 #SBATCH --cpus-per-task=4
@@ -38,6 +38,7 @@ fi
 source ~/miniforge3/etc/profile.d/conda.sh
 conda activate egnexus
 
+cd "$SLURM_SUBMIT_DIR"
 mkdir -p logs
 
 echo "=== chr${SLURM_ARRAY_TASK_ID} on $(hostname) at $(date) ==="
