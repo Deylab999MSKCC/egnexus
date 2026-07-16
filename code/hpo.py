@@ -5,11 +5,17 @@ Step 2: Hyperparameter optimization with Optuna.
 Reads <run-dir>/training_set.parquet (where <run-dir> = runs/<config.run_name>/),
 runs Optuna HPO, writes <run-dir>/best_params.json.
 
+CV is grouped by chromosome (StratifiedGroupKFold) to match the LOCO regime
+used in Step 3: no chromosome appears in both train and validation of a fold.
+
+The scale_pos_weight upper bound is derived from the run's own neg/pos ratio,
+so runs with different class balance get a comparable search space.
+
 Config keys (all optional, with sensible defaults):
 
     hpo:
       trials:  100          # number of Optuna trials
-      n_folds: 5            # K for stratified K-fold CV
+      n_folds: 5            # K for stratified group K-fold CV
       metric:  auprc        # 'auprc' (default) or 'auroc'
       n_jobs:  4            # XGBoost threads per fit
       seed:    42           # sampler/fold/XGBoost seed during HPO
@@ -25,7 +31,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 import optuna
-from sklearn.model_selection import StratifiedKFold
+from sklearn.model_selection import StratifiedGroupKFold
 from sklearn.metrics import average_precision_score, roc_auc_score
 import xgboost as xgb
 
@@ -41,10 +47,7 @@ def parse_args():
     return p.parse_args()
 
 
-def make_objective(X, y, n_folds, metric, n_jobs, seed):
-    skf = StratifiedKFold(n_splits=n_folds, shuffle=True, random_state=seed)
-    folds = list(skf.split(X, y))
-
+def make_objective(X, y, folds, metric, n_jobs, seed, spw_max):
     def objective(trial):
         params = {
             "objective":         "binary:logistic",
@@ -62,7 +65,8 @@ def make_objective(X, y, n_folds, metric, n_jobs, seed):
             "colsample_bytree":  trial.suggest_float("colsample_bytree", 0.5, 1.0),
             "reg_alpha":         trial.suggest_float("reg_alpha", 1e-8, 10.0, log=True),
             "reg_lambda":        trial.suggest_float("reg_lambda", 1e-8, 10.0, log=True),
-            "scale_pos_weight":  trial.suggest_float("scale_pos_weight", 1.0, 5.0),
+            # upper bound scales with this run's own class imbalance
+            "scale_pos_weight":  trial.suggest_float("scale_pos_weight", 1.0, spw_max, log=True),
         }
         scores = []
         for tr_idx, va_idx in folds:
@@ -110,15 +114,55 @@ def main():
     feature_cols = [c for c in df.columns if c not in NON_FEATURE_COLS]
     X = df[feature_cols]
     y = df["label"]
-    print(f"  rows: {len(df):,}, features: {len(feature_cols)}")
-    print(f"  positives: {(y==1).sum():,}, negatives: {(y==0).sum():,}")
 
-    print(f"\nRunning Optuna: {trials} trials, {n_folds}-fold CV, metric={metric}, seed={seed}")
+    if "chr" not in df.columns:
+        raise KeyError("training_set.parquet has no 'chr' column; needed for grouped CV")
+    groups = df["chr"]
+
+    n_pos = int((y == 1).sum())
+    n_neg = int((y == 0).sum())
+    if n_pos == 0 or n_neg == 0:
+        raise ValueError("Training set has only one class.")
+
+    print(f"  rows: {len(df):,}, features: {len(feature_cols)}")
+    print(f"  positives: {n_pos:,}, negatives: {n_neg:,}")
+
+    # scale_pos_weight: the balance point is neg/pos. Give the search room to
+    # reach it and overshoot, with a floor of 5.0 so balanced runs keep the old range.
+    neg_pos = n_neg / n_pos
+    spw_max = float(max(5.0, 2.0 * neg_pos))
+    print(f"  neg/pos ratio: {neg_pos:.1f}")
+    print(f"  scale_pos_weight search range: [1.0, {spw_max:.1f}] (log)")
+
+    # Chromosome-grouped CV, matching the LOCO regime used at train time
+    n_groups = groups.nunique()
+    if n_folds > n_groups:
+        raise ValueError(f"n_folds ({n_folds}) exceeds number of chromosomes ({n_groups})")
+    sgkf = StratifiedGroupKFold(n_splits=n_folds, shuffle=True, random_state=seed)
+    folds = list(sgkf.split(X, y, groups=groups))
+
+    print(f"\nCV folds (grouped by chromosome, {n_groups} chromosomes):")
+    for i, (tr_idx, va_idx) in enumerate(folds, 1):
+        y_va = y.iloc[va_idx]
+        va_chrms = sorted(groups.iloc[va_idx].unique(),
+                          key=lambda c: int(c.replace("chr", ""))
+                          if c.replace("chr", "").isdigit() else 99)
+        if y_va.sum() == 0 or y_va.sum() == len(y_va):
+            raise ValueError(
+                f"Fold {i} validation set has a single class "
+                f"({int(y_va.sum())} pos / {len(y_va)} rows). "
+                f"Lower hpo.n_folds or check the label set."
+            )
+        print(f"  fold {i}: val n={len(va_idx):,}  pos={int(y_va.sum()):,}  "
+              f"chrms={','.join(va_chrms)}")
+
+    print(f"\nRunning Optuna: {trials} trials, {n_folds}-fold grouped CV, "
+          f"metric={metric}, seed={seed}")
 
     optuna.logging.set_verbosity(optuna.logging.WARNING)
     sampler = optuna.samplers.TPESampler(seed=seed)
     study = optuna.create_study(direction="maximize", sampler=sampler)
-    obj = make_objective(X, y, n_folds, metric, n_jobs, seed)
+    obj = make_objective(X, y, folds, metric, n_jobs, seed, spw_max)
 
     last_print = [time.time()]
     def callback(study, trial):
@@ -137,6 +181,12 @@ def main():
     for k, v in sorted(study.best_params.items()):
         print(f"  {k} = {v}")
 
+    # Warn if the optimum pinned to a boundary
+    spw_best = study.best_params.get("scale_pos_weight")
+    if spw_best is not None and spw_best > 0.98 * spw_max:
+        print(f"\n  WARNING: scale_pos_weight pinned near its upper bound "
+              f"({spw_best:.2f} vs max {spw_max:.2f}). Consider raising the bound.")
+
     out = {
         "best_params":   study.best_params,
         "best_score":    float(study.best_value),
@@ -145,6 +195,12 @@ def main():
         "n_folds":       n_folds,
         "seed":          seed,
         "feature_count": len(feature_cols),
+        "cv_strategy":   "StratifiedGroupKFold(groups=chr, shuffle=True)",
+        "class_balance": {
+            "n_pos":         n_pos,
+            "n_neg":         n_neg,
+            "neg_pos_ratio": float(neg_pos),
+        },
         "fixed_params": {
             "objective":   "binary:logistic",
             "eval_metric": "aucpr",
@@ -160,7 +216,8 @@ def main():
             "colsample_bytree": "float [0.5, 1.0]",
             "reg_alpha":        "log-uniform [1e-8, 10]",
             "reg_lambda":       "log-uniform [1e-8, 10]",
-            "scale_pos_weight": "float [1.0, 5.0]",
+            "scale_pos_weight": f"log-uniform [1.0, {spw_max:.4g}]  "
+                                f"(max(5, 2 * neg/pos))",
         },
     }
     out_path = run_dir / "best_params.json"
@@ -175,6 +232,8 @@ def main():
             "n_folds": n_folds,
             "metric":  metric,
             "seed":    seed,
+            "cv_strategy": "StratifiedGroupKFold(groups=chr)",
+            "scale_pos_weight_max": spw_max,
         },
         "best_score":  float(study.best_value),
         "best_params": study.best_params,
