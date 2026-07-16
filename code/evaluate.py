@@ -11,11 +11,13 @@ BATCH MODE (recommended) — drive multiple evaluations from one config:
 
 The eval config names a training run to evaluate, then lists multiple
 label sets to compare against. Each label set produces its own
-runs/<train_run>/eval/<name>/ directory with metrics + calibration plot.
+runs/<train_run>/eval/<name>/ directory with metrics + calibration plot,
+and all label sets are drawn together on one PR/ROC figure.
 Example config:
 
     # configs/eval_compare.yaml
     train_run: train_strict       # uses runs/train_strict/scores/egnexus_scores.parquet
+    name: strict_vs_lenient       # optional; names the combined figure
     label_sets:
       - name: strict
         pos: labels/strict_pos.txt
@@ -42,6 +44,21 @@ Each evaluation writes:
     evaluation_table.parquet
     manifest.json            inputs + outputs for that eval
     labels/{pos,neg}.txt     copies of the pos/neg used
+
+Batch mode additionally writes, at runs/<train_run>/eval/:
+    pr_roc_<name>.png/.pdf   all label sets on one PR panel and one ROC panel
+    summary.json
+
+NOTE ON INTERPRETATION
+    The combined figure is ONE MODEL scored against SEVERAL label sets. Those
+    label sets generally have different baselines (positive rates), and AUPRC
+    is not comparable across different baselines: a higher AUPRC on a higher
+    baseline may only mean an easier label set. The figure and the summary
+    table both print the baseline per label set, and a warning is emitted when
+    they differ. To compare label DEFINITIONS against each other, hold the
+    eval label set fixed and vary the training run instead, i.e. run this
+    script once per train_run with an identical label_sets block and read the
+    results per label set.
 """
 
 import argparse
@@ -58,11 +75,19 @@ from sklearn.metrics import (
 from sklearn.calibration import calibration_curve
 
 from _common import copy_label_files, file_info, now_iso, load_config
+from plot_pr_roc import (
+    compute_metrics,
+    plot_pr_roc as draw_pr_roc,
+    warn_if_baselines_differ,
+)
 
 
 def evaluate_predictions(preds_df, labels_df, outdir, score_col="score_mean", title=None):
     """
-    Compute metrics, save outputs, return overall metrics dict.
+    Compute metrics, save outputs, return (overall metrics dict, merged table).
+
+    The merged table has ['chrm_gene_peak', 'label', score_col, 'chr'] and is
+    returned so callers can draw combined figures without re-merging.
 
     Args:
         preds_df: DataFrame with ['chrm_gene_peak', score_col].
@@ -101,6 +126,7 @@ def evaluate_predictions(preds_df, labels_df, outdir, score_col="score_mean", ti
         "n_total": int(n_matched),
         "n_pos":   int(y.sum()),
         "n_neg":   int(len(y) - y.sum()),
+        "baseline": float(y.sum()) / len(y),
         "n_label_rows_total":                    int(n_label_rows),
         "n_label_rows_missing_from_predictions": int(n_missing),
         "AUROC":   float(roc_auc_score(y, s)),
@@ -110,6 +136,7 @@ def evaluate_predictions(preds_df, labels_df, outdir, score_col="score_mean", ti
     }
 
     print(f"  matched: {n_matched:,} rows  ({overall['n_pos']:,} pos, {overall['n_neg']:,} neg)")
+    print(f"  baseline: {overall['baseline']:.4f}")
     print(f"  AUROC: {overall['AUROC']:.4f}")
     print(f"  AUPRC: {overall['AUPRC']:.4f}")
     print(f"  Brier: {overall['Brier']:.4f}")
@@ -161,11 +188,15 @@ def evaluate_predictions(preds_df, labels_df, outdir, score_col="score_mean", ti
 
     merged.to_parquet(outdir / "evaluation_table.parquet", index=False)
 
-    return overall
+    return overall, merged
 
 
 def run_single_eval(scores_path, pos_path, neg_path, out_dir, score_col=None, title=None):
-    """One evaluation: load files, compute metrics, copy labels, write manifest."""
+    """
+    One evaluation: load files, compute metrics, copy labels, write manifest.
+
+    Returns (overall metrics dict, merged table).
+    """
     print(f"\nLoading predictions from {scores_path}")
     preds = pd.read_parquet(scores_path)
     print(f"  {len(preds):,} prediction rows")
@@ -181,11 +212,11 @@ def run_single_eval(scores_path, pos_path, neg_path, out_dir, score_col=None, ti
 
     print(f"Loading positives from {pos_path}")
     pos = pd.read_csv(pos_path, sep="\t", header=None, names=["chrm_gene_peak"])
-    print(f"  {len(pos):,} positive trios")
+    print(f"  {len(pos):,} positive pairs")
 
     print(f"Loading negatives from {neg_path}")
     neg = pd.read_csv(neg_path, sep="\t", header=None, names=["chrm_gene_peak"])
-    print(f"  {len(neg):,} negative trios")
+    print(f"  {len(neg):,} negative pairs")
 
     pos["label"] = 1
     neg["label"] = 0
@@ -193,7 +224,7 @@ def run_single_eval(scores_path, pos_path, neg_path, out_dir, score_col=None, ti
 
     out_dir = Path(out_dir)
     print(f"\nEvaluating into {out_dir} ...")
-    overall = evaluate_predictions(
+    overall, merged = evaluate_predictions(
         preds_df  = preds,
         labels_df = labels,
         outdir    = out_dir,
@@ -217,7 +248,7 @@ def run_single_eval(scores_path, pos_path, neg_path, out_dir, score_col=None, ti
     }
     with open(out_dir / "manifest.json", "w") as f:
         json.dump(manifest, f, indent=2)
-    return overall
+    return overall, merged
 
 
 def parse_args():
@@ -226,10 +257,12 @@ def parse_args():
     p.add_argument("--config", default=None, help="Eval config YAML (batch mode)")
     # One-off mode
     p.add_argument("--scores", default=None, help="Predictions parquet (one-off mode)")
-    p.add_argument("--pos",    default=None, help="Positive trios file (one-off mode)")
-    p.add_argument("--neg",    default=None, help="Negative trios file (one-off mode)")
+    p.add_argument("--pos",    default=None, help="Positive pairs file (one-off mode)")
+    p.add_argument("--neg",    default=None, help="Negative pairs file (one-off mode)")
     p.add_argument("--out",    default=None, help="Output directory (one-off mode)")
     p.add_argument("--score-col", default=None, help="Score column name (auto-detect if omitted)")
+    p.add_argument("--no-plot", action="store_true",
+                   help="Skip the combined PR/ROC figure (batch mode)")
     return p.parse_args()
 
 
@@ -270,12 +303,17 @@ def main():
                 f"run Step 4 to aggregate, then re-try this evaluation."
             )
 
+        # Figure name: config 'name' key, else the config filename stem.
+        # Keeps figures from different eval configs on the same run distinct.
+        fig_name = config.get("name", Path(args.config).stem)
+
         print(f"Eval config: {args.config}")
         print(f"Training run: {train_run}")
         print(f"Scores: {scores_path}")
         print(f"Label sets to evaluate against: {len(config['label_sets'])}")
 
         summary = []
+        curves = {}
         for ls in config["label_sets"]:
             for k in ("name", "pos", "neg"):
                 if k not in ls:
@@ -284,7 +322,7 @@ def main():
             out_dir = train_dir / "eval" / name
             print(f"\n--- Eval '{name}' ---")
             try:
-                overall = run_single_eval(
+                overall, merged = run_single_eval(
                     scores_path = scores_path,
                     pos_path    = ls["pos"],
                     neg_path    = ls["neg"],
@@ -293,25 +331,49 @@ def main():
                     title       = f"{train_run} vs {name}",
                 )
                 summary.append({
-                    "name":  name,
-                    "AUROC": overall["AUROC"],
-                    "AUPRC": overall["AUPRC"],
-                    "Brier": overall["Brier"],
-                    "n":     overall["n_total"],
-                    "out":   str(out_dir),
+                    "name":     name,
+                    "AUROC":    overall["AUROC"],
+                    "AUPRC":    overall["AUPRC"],
+                    "Brier":    overall["Brier"],
+                    "baseline": overall["baseline"],
+                    "n":        overall["n_total"],
+                    "out":      str(out_dir),
                 })
+                curves[name] = compute_metrics(
+                    merged["label"].values,
+                    merged[overall["score_column"]].values,
+                )
             except Exception as e:
                 print(f"  FAILED: {e}")
                 summary.append({"name": name, "error": str(e)})
 
         # Summary table
-        print(f"\n========= Summary: {train_run} vs N label sets =========")
-        print(f"{'eval set':<20} {'AUROC':>7} {'AUPRC':>7} {'Brier':>7} {'n':>8}")
+        print(f"\n========= Summary: {train_run} vs {len(summary)} label sets =========")
+        print(f"{'eval set':<20} {'AUROC':>7} {'AUPRC':>7} {'Brier':>7} "
+              f"{'baseline':>9} {'n':>10}")
         for s in summary:
             if "error" in s:
                 print(f"{s['name']:<20} ERROR: {s['error']}")
             else:
-                print(f"{s['name']:<20} {s['AUROC']:>7.4f} {s['AUPRC']:>7.4f} {s['Brier']:>7.4f} {s['n']:>8,}")
+                print(f"{s['name']:<20} {s['AUROC']:>7.4f} {s['AUPRC']:>7.4f} "
+                      f"{s['Brier']:>7.4f} {s['baseline']:>9.4f} {s['n']:>10,}")
+
+        if curves:
+            warn_if_baselines_differ(curves)
+
+        # Combined PR/ROC figure across all label sets
+        figs = []
+        if curves and not args.no_plot:
+            print(f"\n=== Combined PR/ROC across {len(curves)} label set(s) ===")
+            figs = draw_pr_roc(
+                curves,
+                train_dir / "eval",
+                title=f"{train_run} vs {len(curves)} label set"
+                      f"{'s' if len(curves) != 1 else ''}",
+                stem=f"pr_roc_{fig_name}",
+            )
+        elif not curves:
+            print("\nNo successful evaluations — skipping combined figure.")
 
         # Write summary at the train run's eval/ dir
         summary_path = train_dir / "eval" / "summary.json"
@@ -322,6 +384,7 @@ def main():
                 "config":    str(Path(args.config).resolve()),
                 "created_at": now_iso(),
                 "evaluations": summary,
+                "figures":    [str(p) for p in figs],
             }, f, indent=2)
         print(f"\nWrote summary: {summary_path}")
 
