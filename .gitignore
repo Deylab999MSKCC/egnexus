@@ -25,6 +25,7 @@ data/*.txt
 data/*.tsv
 data/*.parquet
 labels/
+comparisons/
 
 # Keep the README in data/ tracked
 !data/README.md

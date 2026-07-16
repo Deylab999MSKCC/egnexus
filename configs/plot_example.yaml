@@ -1,0 +1,42 @@
+# -----------------------------------------------------------------------------
+# egNexus PR/ROC comparison config template
+#
+# Compare the canonical LOCO performance of several training runs on one
+# figure. Each run contributes one PR curve and one ROC curve, read from
+# runs/<run>/eval/holdout_predictions.parquet.
+#
+# Copy this file (e.g. configs/plot_label_defs.yaml), edit the values,
+# then run:
+#     python code/plot_pr_roc.py --config configs/plot_label_defs.yaml
+#
+# Prerequisite: every run listed must have been through Step 4
+# (aggregate_and_eval.py), which is what produces holdout_predictions.parquet.
+# Step 3 in --eval-only mode is sufficient; genome-wide scores are not needed.
+#
+# Reading the output: AUPRC is only comparable between runs whose baselines
+# match. Runs that differ in negative sampling have different baselines, and
+# the script prints a warning when that is the case.
+# -----------------------------------------------------------------------------
+
+# Short identifier, used in the figure title and the default output path.
+name: label_definitions
+
+# Where the figures, metrics table and manifest go.
+# Defaults to comparisons/<name>/ if omitted.
+out: comparisons/label_definitions
+
+# Optional: override the figure title. Defaults to
+# "Canonical LOCO evaluation: <name>".
+# title: egNexus across label definitions
+
+# Optional: root of the run directories. Defaults to runs/.
+# runs_dir: runs
+
+# Run names to compare. These are the run_name values from the training
+# configs, i.e. the directory names under runs/. Curves are drawn and
+# coloured in the order listed here.
+runs:
+  - 5-closest-neg
+  - 5-closest-neg_exclusive
+  - z-score
+  - z-score-v2
