@@ -18,6 +18,7 @@ __pycache__/
 .idea/
 *.swp
 *.swo
+deprecated/
 
 # Large data files — users should symlink, not commit
 data/*.txt
@@ -27,3 +28,6 @@ labels/
 
 # Keep the README in data/ tracked
 !data/README.md
+# generated comparison plots
+*.pdf
+*.png
