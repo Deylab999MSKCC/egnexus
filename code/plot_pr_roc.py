@@ -103,6 +103,33 @@ RCPARAMS = {
 SCORE_COL_CANDIDATES = ("score_mean", "egNexus", "score")
 
 
+# Optional: pin specific curves to fixed colors. Leave empty for the default
+# sorted-order assignment. Fill in {name: "#hex"} to force a color for a
+# particular run/label set (e.g. keep one model the same color across papers).
+COLOR_OVERRIDES = {}
+
+
+def assign_colors(names, palette=PALETTE, overrides=None):
+    """Map each curve name to a color, deterministically and order-independently.
+
+    Names are sorted, then colors are taken from the palette in sequence. This
+    guarantees (a) the same set of names always gets the same colors, in both
+    this script and evaluate.py, regardless of the order curves are passed, and
+    (b) adjacent curves get distinct palette entries rather than the near-
+    duplicate or colliding colors a hash could produce. COLOR_OVERRIDES pins
+    specific names to fixed colors; everything else fills from the palette.
+    """
+    overrides = overrides or COLOR_OVERRIDES
+    out, idx = {}, 0
+    for name in sorted(names):
+        if name in overrides:
+            out[name] = overrides[name]
+        else:
+            out[name] = palette[idx % len(palette)]
+            idx += 1
+    return out
+
+
 def _style_axis(ax):
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
@@ -213,8 +240,10 @@ def plot_pr_roc(results, outdir, title=None, stem="pr_roc_comparison"):
             1, 2, figsize=(7.2, 3.4), constrained_layout=True
         )
 
-        for i, (name, m) in enumerate(results.items()):
-            color = PALETTE[i % len(PALETTE)]
+        color_map = assign_colors(results.keys())
+        for name in sorted(results.keys()):
+            m = results[name]
+            color = color_map[name]
             rec, prec = m["_pr"]
             fpr, tpr = m["_roc"]
 
@@ -267,7 +296,8 @@ def print_summary(results, label="run"):
     print("\n" + "-" * 78)
     print(f"{label:<28}{'n':>10}{'pos':>8}{'baseline':>10}{'AUPRC':>10}{'AUROC':>10}")
     print("-" * 78)
-    for name, m in results.items():
+    for name in sorted(results.keys()):
+        m = results[name]
         print(f"{name:<28}{m['n_total']:>10,}{m['n_pos']:>8,}"
               f"{m['baseline']:>10.3f}{m['AUPRC']:>10.3f}{m['AUROC']:>10.3f}")
     print("-" * 78)
@@ -312,8 +342,8 @@ def run_comparison(runs, out_dir, runs_dir="runs", title=None):
 
     # Metrics table
     summary_rows = [
-        {"run": name, **{k: v for k, v in m.items() if not k.startswith("_")}}
-        for name, m in results.items()
+        {"run": name, **{k: v for k, v in results[name].items() if not k.startswith("_")}}
+        for name in sorted(results.keys())
     ]
     csv_path = out_dir / "metrics_summary.csv"
     pd.DataFrame(summary_rows).to_csv(csv_path, index=False)
