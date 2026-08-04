@@ -5,20 +5,6 @@ Step 2: Hyperparameter optimization with Optuna.
 Reads <run-dir>/training_set.parquet (where <run-dir> = runs/<config.run_name>/),
 runs Optuna HPO, writes <run-dir>/best_params.json.
 
-CV is grouped by chromosome (StratifiedGroupKFold) to match the LOCO regime used
-in Step 3: no chromosome appears in both train and validation of a fold.
-
-Two design choices vs the earlier version:
-  * The objective POOLS out-of-fold predictions and scores AUPRC once over all
-    of them, instead of averaging per-fold scores. With rare positives on small
-    chromosomes, the per-fold mean is noisy; pooling gives Optuna a stabler target.
-  * Trees are chosen by EARLY STOPPING on an inner chr-grouped split carved from
-    each fold's own training data (never the outer val fold). After HPO, the best
-    params are refit across folds and the MEDIAN best iteration is written back as
-    a concrete n_estimators, so Step 3 can consume best_params.json unchanged.
-
-Config keys (all optional, with sensible defaults):
-
     hpo:
       trials:  100                 # number of Optuna trials
       n_folds: 5                   # K for stratified group K-fold CV

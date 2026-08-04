@@ -36,8 +36,17 @@ ONE-OFF MODE — via CLI, no config:
 Writes:
     pr_roc_comparison.png    600 DPI raster
     pr_roc_comparison.pdf    vector, Arial embedded
-    metrics_summary.csv      AUROC / AUPRC / baseline / counts per run
+    metrics_summary.csv      AUROC / AUPRC / baseline / counts / operating point
     manifest.json            inputs + outputs
+
+OPERATING POINT AT A TARGET RECALL
+    metrics_summary.csv also reports, per run, the score threshold that first
+    reaches RECALL_TARGET (default 0.70) and the precision there:
+        score_at_recall70      the cutoff to call a pair "connected"
+        precision_at_recall70  precision achieved at that cutoff
+    The threshold reported is the HIGHEST score still achieving at least the
+    target recall, i.e. the strictest cutoff that keeps 70% of true positives.
+    Both are None if the model never reaches the target recall.
 
 OVERLAPPING LABEL SETS
     A trio may appear in both the pos and neg file (an intended, supported
@@ -54,13 +63,14 @@ NOTE ON INTERPRETATION
     so a higher AUPRC there reflects an easier label set, not a better model.
     AUROC is insensitive to the baseline but still depends on which negatives
     were chosen. The baseline is printed for every curve so the comparison can
-    be read honestly.
+    be read honestly. The same caveat applies to precision_at_recall70.
 """
 
 import argparse
 import json
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 import matplotlib
 matplotlib.use("Agg")
@@ -101,6 +111,12 @@ RCPARAMS = {
 }
 
 SCORE_COL_CANDIDATES = ("score_mean", "egNexus", "score")
+
+# Recall at which the reported operating point (score cutoff + precision) is taken.
+RECALL_TARGET = 0.70
+_RT = int(round(RECALL_TARGET * 100))
+KEY_SCORE_AT = f"score_at_recall{_RT}"
+KEY_PREC_AT  = f"precision_at_recall{_RT}"
 
 
 # Optional: pin specific curves to fixed colors. Leave empty for the default
@@ -198,15 +214,40 @@ def load_holdout(run, runs_dir=Path("runs")):
     return df, score_col, ho_path
 
 
+def operating_point_at_recall(prec, rec, thresholds, target=RECALL_TARGET):
+    """Score cutoff and precision at the first point reaching `target` recall.
+
+    sklearn's precision_recall_curve returns recall in DECREASING order, with
+    thresholds increasing and one shorter than prec/rec (its final point,
+    recall=0/precision=1, has no threshold). Among points that have a
+    threshold, the last one with recall >= target is the strictest cutoff that
+    still retains `target` of the positives.
+
+    Returns (score, precision), or (None, None) if target recall is never met.
+    """
+    n_thr = len(thresholds)
+    if n_thr == 0:
+        return None, None
+    rec_t = np.asarray(rec[:n_thr], dtype=float)
+    prec_t = np.asarray(prec[:n_thr], dtype=float)
+    ok = np.flatnonzero(rec_t >= target)
+    if ok.size == 0:
+        return None, None
+    i = int(ok[-1])
+    return float(thresholds[i]), float(prec_t[i])
+
+
 def compute_metrics(y, s):
-    """AUROC / AUPRC / baseline / counts and the curves for one curve."""
+    """AUROC / AUPRC / baseline / counts / operating point, plus the curves."""
     n_pos = int(y.sum())
     n_neg = int(len(y) - n_pos)
     if n_pos == 0 or n_neg == 0:
         raise ValueError("Only one class present - cannot compute metrics.")
 
-    prec, rec, _ = precision_recall_curve(y, s)
+    prec, rec, thresholds = precision_recall_curve(y, s)
     fpr, tpr, _ = roc_curve(y, s)
+    score_at, prec_at = operating_point_at_recall(prec, rec, thresholds)
+
     return {
         "n_total":  int(len(y)),
         "n_pos":    n_pos,
@@ -214,6 +255,8 @@ def compute_metrics(y, s):
         "baseline": n_pos / len(y),
         "AUROC":    float(roc_auc_score(y, s)),
         "AUPRC":    float(average_precision_score(y, s)),
+        KEY_SCORE_AT: score_at,
+        KEY_PREC_AT:  prec_at,
         "_pr":      (rec, prec),
         "_roc":     (fpr, tpr),
     }
@@ -225,7 +268,8 @@ def plot_pr_roc(results, outdir, title=None, stem="pr_roc_comparison"):
 
     Args:
         results: dict of curve_name -> metrics dict from compute_metrics.
-                 Curves are drawn in insertion order.
+                 Curves are drawn in sorted-name order; colors are keyed by
+                 name (see assign_colors) so they are stable across figures.
         outdir:  output directory.
         title:   figure suptitle.
         stem:    output filename stem, without extension.
@@ -252,6 +296,9 @@ def plot_pr_roc(results, outdir, title=None, stem="pr_roc_comparison"):
             ax_pr.axhline(m["baseline"], color=color, ls=":", lw=0.7, alpha=0.8)
             ax_roc.plot(fpr, tpr, lw=1.4, color=color,
                         label=f"{name}  {m['AUROC']:.3f}")
+
+        # mark the target recall the reported operating point is taken at
+        ax_pr.axvline(RECALL_TARGET, color=C_REF, ls="--", lw=0.7, alpha=0.9)
 
         ax_pr.set_xlabel("Recall")
         ax_pr.set_ylabel("Precision")
@@ -291,16 +338,25 @@ def warn_if_baselines_differ(results):
     return False
 
 
+def _fmt(v, nd=3):
+    return "n/a" if v is None else f"{v:.{nd}f}"
+
+
 def print_summary(results, label="run"):
     """Print the metrics table, with the baseline shown for every curve."""
-    print("\n" + "-" * 78)
-    print(f"{label:<28}{'n':>10}{'pos':>8}{'baseline':>10}{'AUPRC':>10}{'AUROC':>10}")
-    print("-" * 78)
+    width = 100
+    print("\n" + "-" * width)
+    print(f"{label:<28}{'n':>10}{'pos':>8}{'baseline':>10}{'AUPRC':>10}{'AUROC':>10}"
+          f"{f'score@r{_RT}':>13}{f'prec@r{_RT}':>11}")
+    print("-" * width)
     for name in sorted(results.keys()):
         m = results[name]
         print(f"{name:<28}{m['n_total']:>10,}{m['n_pos']:>8,}"
-              f"{m['baseline']:>10.3f}{m['AUPRC']:>10.3f}{m['AUROC']:>10.3f}")
-    print("-" * 78)
+              f"{m['baseline']:>10.3f}{m['AUPRC']:>10.3f}{m['AUROC']:>10.3f}"
+              f"{_fmt(m[KEY_SCORE_AT], 4):>13}{_fmt(m[KEY_PREC_AT]):>11}")
+    print("-" * width)
+    print(f"score@r{_RT} = strictest score cutoff still retaining {_RT}% of positives; "
+          f"prec@r{_RT} = precision there.")
     warn_if_baselines_differ(results)
 
 
@@ -327,6 +383,11 @@ def run_comparison(runs, out_dir, runs_dir="runs", title=None):
 
         print(f"  pos {m['n_pos']:,}  neg {m['n_neg']:,}  baseline {m['baseline']:.3f}")
         print(f"  AUPRC {m['AUPRC']:.4f}   AUROC {m['AUROC']:.4f}")
+        if m[KEY_SCORE_AT] is None:
+            print(f"  never reaches {RECALL_TARGET:.0%} recall — operating point n/a")
+        else:
+            print(f"  at {RECALL_TARGET:.0%} recall: score >= {m[KEY_SCORE_AT]:.4f}, "
+                  f"precision {m[KEY_PREC_AT]:.4f}")
 
         m["score_column"] = score_col
         results[run] = m
@@ -353,6 +414,7 @@ def run_comparison(runs, out_dir, runs_dir="runs", title=None):
         "step": "plot_pr_roc",
         "comparison_dir": str(out_dir.resolve()),
         "created_at": now_iso(),
+        "recall_target": RECALL_TARGET,
         "inputs": inputs,
         "outputs": {
             "figures": [str(p) for p in figs],
