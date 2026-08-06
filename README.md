@@ -1,6 +1,6 @@
 # egNexus
 
-XGBoost-based binary classifier for predicting whether an scE2G candidate
+XGBoost-based binary classifier for predicting whether a candidate
 peak regulates a given gene, trained on CRISPRi-derived labels and evaluated
 with leave-one-chromosome-out (LOCO) validation.
 
